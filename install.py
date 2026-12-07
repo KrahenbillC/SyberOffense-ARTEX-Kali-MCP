@@ -7,6 +7,7 @@ import subprocess
 import secrets
 import json
 import socket
+import ipaddress
 from pathlib import Path
 
 VERSION = "1.0.0"
@@ -17,6 +18,7 @@ REQUIREMENTS = BASE_DIR / "requirements.txt"
 SERVER_FILE = BASE_DIR / "kali_mcp_server.py"
 CONFIG_FILE = BASE_DIR / "config.json"
 MCP_PORT = 8000
+
 
 def banner():
     print("=" * 60)
@@ -82,6 +84,30 @@ def check_docker():
     return container
 
 
+def _get_ipam_gateway(network_ref):
+    result = subprocess.check_output(
+        ["sudo", "docker", "network", "inspect", network_ref],
+        text=True
+    )
+    net_details = json.loads(result)
+    if not net_details:
+        return None
+
+    ipam_configs = net_details[0].get("IPAM", {}).get("Config") or []
+    for cfg in ipam_configs:
+        candidate = cfg.get("Gateway", "").strip()
+        if not candidate:
+            continue
+        try:
+            ip = ipaddress.ip_address(candidate)
+            if isinstance(ip, ipaddress.IPv4Address):
+                return str(ip)
+        except ValueError:
+            continue
+
+    return None
+
+
 def detect_gateway(container):
     print("\n[3/6] Detecting Docker network gateway...")
 
@@ -106,10 +132,19 @@ def detect_gateway(container):
         sys.exit("[FAIL] Expected one ARTEX network.")
 
     name, network = next(iter(networks.items()))
-    gateway = network.get("Gateway")
+    gateway = (network.get("Gateway") or "").strip()
+
+    if not gateway:
+        network_ref = (network.get("NetworkID") or name).strip()
+        gateway = _get_ipam_gateway(network_ref)
 
     if not gateway:
         sys.exit("[FAIL] Docker gateway not found.")
+
+    try:
+        ipaddress.IPv4Address(gateway)
+    except ValueError:
+        sys.exit(f"[FAIL] Invalid Docker gateway IP: {gateway}")
 
     print("[PASS] Docker network:", name)
     print("[PASS] Docker gateway:", gateway)
@@ -176,6 +211,20 @@ def setup_token():
     print("[PASS] Token permissions restricted to 0600")
 
 
+def _write_secure_file(path, content, mode):
+    if path.is_symlink():
+        sys.exit(f"[FAIL] Target file cannot be a symbolic link: {path.name}")
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    fd = os.open(path, flags, mode)
+    with os.fdopen(fd, "w") as file:
+        file.write(content)
+    path.chmod(mode)
+
+
 def configure_server(gateway, container):
     print("\n[6/6] Configuring MCP server...")
 
@@ -195,8 +244,7 @@ def configure_server(gateway, container):
         "endpoint": f"http://{gateway}:{MCP_PORT}/mcp"
     }
 
-    CONFIG_FILE.write_text(json.dumps(config, indent=4))
-    CONFIG_FILE.chmod(0o600)
+    _write_secure_file(CONFIG_FILE, json.dumps(config, indent=4), 0o600)
 
     print("[PASS] Configuration file created")
     print("[PASS] MCP endpoint:", config["endpoint"])
@@ -226,8 +274,7 @@ UMask=0077
 WantedBy=default.target
 """
 
-    service_file.write_text(content)
-    service_file.chmod(0o644)
+    _write_secure_file(service_file, content, 0o644)
 
     subprocess.run(
         ["systemctl", "--user", "daemon-reload"],
@@ -242,7 +289,6 @@ WantedBy=default.target
 
     print("[PASS] Systemd service deployed")
     print("[PASS] MCP server start requested")
-
 
 
 def stop_existing_service():
@@ -323,6 +369,7 @@ def main():
     stop_existing_service()
     configure_server(gateway, container)
     deploy_service(python, gateway)
+
 
 if __name__ == "__main__":
     main()
